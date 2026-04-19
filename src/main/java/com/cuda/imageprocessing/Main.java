@@ -9,10 +9,7 @@ import java.util.Map;
 
 /**
  * Главный класс программы.
- * Тестирование обработки изображений на CUDA с разными типами данных:
- * float32, float16, int32, int16, uint8
- *
- * Для каждого типа данных и каждого размера изображения проводятся замеры времени.
+ * Тестирование обработки изображений на CUDA с разными типами данных.
  */
 public class Main {
 
@@ -56,8 +53,9 @@ public class Main {
         CudaImageProcessor processor = new CudaImageProcessor();
         processor.initialize(PTX_FILE);
 
-        // Структура для хранения всех результатов: размер -> тип -> среднее время
-        Map<String, Map<String, Double>> allResults = new LinkedHashMap<>();
+        // Структуры для хранения всех результатов: размер -> тип -> среднее время
+        Map<String, Map<String, Double>> allTotalResults = new LinkedHashMap<>();
+        Map<String, Map<String, Double>> allKernelResults = new LinkedHashMap<>();
 
         try {
             for (int[] size : TEST_SIZES) {
@@ -70,7 +68,6 @@ public class Main {
                         sizeKey, (width * (double) height) / 1_000_000.0);
                 System.out.println("=".repeat(80));
 
-                // Генерируем тестовое изображение один раз для всех типов
                 System.out.println("Генерация тестового изображения...");
                 long genStart = System.nanoTime();
                 BufferedImage testImage = ImageUtils.generateTestImage(width, height);
@@ -78,24 +75,25 @@ public class Main {
                 System.out.printf("Изображение сгенерировано за %.3f мс%n",
                         (genEnd - genStart) / 1_000_000.0);
 
-                // Сохраняем исходное
                 String inputPath = OUTPUT_DIR + String.format("input_%s.png", sizeKey);
                 ImageUtils.saveImage(testImage, inputPath, "png");
 
-                Map<String, Double> sizeResults = new LinkedHashMap<>();
+                Map<String, Double> sizeTotalResults = new LinkedHashMap<>();
+                Map<String, Double> sizeKernelResults = new LinkedHashMap<>();
 
-                // Тестируем каждый тип данных
                 for (DataType dataType : TEST_DATA_TYPES) {
-                    double avgTime = runTestForDataType(
-                            processor, testImage, width, height, dataType);
-                    sizeResults.put(dataType.getName(), avgTime);
+                    // Метод возвращает массив[Общее_Время, Время_Ядра]
+                    double[] avgTimes = runTestForDataType(processor, testImage, width, height, dataType);
+                    sizeTotalResults.put(dataType.getName(), avgTimes[0]);
+                    sizeKernelResults.put(dataType.getName(), avgTimes[1]);
                 }
 
-                allResults.put(sizeKey, sizeResults);
+                allTotalResults.put(sizeKey, sizeTotalResults);
+                allKernelResults.put(sizeKey, sizeKernelResults);
             }
 
-            // ==================== Итоговая сводная таблица ====================
-            printSummaryTable(allResults);
+            // ==================== Итоговые сводные таблицы ====================
+            printSummaryTables(allTotalResults, allKernelResults);
 
         } finally {
             processor.cleanup();
@@ -107,18 +105,19 @@ public class Main {
     /**
      * Запуск тестирования для одного типа данных.
      *
-     * @return среднее время обработки в мс
+     * @return массив {общее среднее время (мс), среднее время ядра (мс)}
      */
-    private static double runTestForDataType(CudaImageProcessor processor,
-                                             BufferedImage testImage,
-                                             int width, int height,
-                                             DataType dataType) throws Exception {
+    private static double[] runTestForDataType(CudaImageProcessor processor,
+                                               BufferedImage testImage,
+                                               int width, int height,
+                                               DataType dataType) throws Exception {
         System.out.println("\n" + "-".repeat(70));
         System.out.printf("Тип данных: %s | Размер: %dx%d | Память: ~%.0f МБ%n",
                 dataType.getName(), width, height,
                 (width * (long) height * dataType.getBytesPerPixel()) / (1024.0 * 1024.0));
 
-        List<Double> times = new ArrayList<>();
+        List<Double> totalTimes = new ArrayList<>();
+        List<Double> kernelTimes = new ArrayList<>();
         BufferedImage result = null;
 
         for (int run = 1; run <= RUNS; run++) {
@@ -129,39 +128,59 @@ public class Main {
             long endTime = System.nanoTime();
 
             double elapsedMs = (endTime - startTime) / 1_000_000.0;
-            times.add(elapsedMs);
+            double kernelMs = processor.getLastKernelTimeMs(); // Извлекаем время самого ядра
+
+            totalTimes.add(elapsedMs);
+            kernelTimes.add(kernelMs);
 
             System.out.printf("  Общее время запуска %d: %.3f мс%n", run, elapsedMs);
 
             Thread.sleep(300);
         }
 
-        double avgTime = times.stream().mapToDouble(Double::doubleValue).average().orElse(0);
-        double minTime = times.stream().mapToDouble(Double::doubleValue).min().orElse(0);
-        double maxTime = times.stream().mapToDouble(Double::doubleValue).max().orElse(0);
+        double avgTotal = totalTimes.stream().mapToDouble(Double::doubleValue).average().orElse(0);
+        double minTotal = totalTimes.stream().mapToDouble(Double::doubleValue).min().orElse(0);
+        double maxTotal = totalTimes.stream().mapToDouble(Double::doubleValue).max().orElse(0);
 
-        System.out.printf("%n  Итоги [%s, %dx%d]: мин=%.3f мс, макс=%.3f мс, среднее=%.3f мс%n",
-                dataType.getName(), width, height, minTime, maxTime, avgTime);
+        double avgKernel = kernelTimes.stream().mapToDouble(Double::doubleValue).average().orElse(0);
 
-        // Сохраняем результат
+        System.out.printf("%n  Итоги[%s, %dx%d]: мин=%.3f мс, макс=%.3f мс, среднее ОБЩЕЕ=%.3f мс, среднее ЯДРО=%.3f мс%n",
+                dataType.getName(), width, height, minTotal, maxTotal, avgTotal, avgKernel);
+
         if (result != null) {
             String outputPath = OUTPUT_DIR + String.format("result_%dx%d_%s.png",
                     width, height, dataType.getName());
             ImageUtils.saveImage(result, outputPath, "png");
         }
 
-        return avgTime;
+        return new double[]{avgTotal, avgKernel};
     }
 
     /**
-     * Вывод итоговой сводной таблицы результатов.
+     * Вывод итоговых сводных таблиц результатов.
      */
-    private static void printSummaryTable(Map<String, Map<String, Double>> allResults) {
+    private static void printSummaryTables(Map<String, Map<String, Double>> allTotalResults,
+                                           Map<String, Map<String, Double>> allKernelResults) {
+
+        // 1. Таблица общего времени
+        printGenericTable("ИТОГОВАЯ СВОДНАЯ ТАБЛИЦА (ОБЩЕЕ среднее время с учетом копирования Host-Device, мс)", allTotalResults);
+
+        // 2. Таблица только по ядру
+        printGenericTable("СВОДНАЯ ТАБЛИЦА (ТОЛЬКО ВРЕМЯ ЯДРА сдвиг+размытие, мс)", allKernelResults);
+
+        // Ускорение
+        printSpeedupTable("УСКОРЕНИЕ ОТНОСИТЕЛЬНО FLOAT32 (ПО ОБЩЕМУ ВРЕМЕНИ):", allTotalResults);
+        printSpeedupTable("УСКОРЕНИЕ ОТНОСИТЕЛЬНО FLOAT32 (ТОЛЬКО ПО ВРЕМЕНИ ЯДРА):", allKernelResults);
+
+        // Размер памяти
+        printMemoryTable();
+    }
+
+    private static void printGenericTable(String title, Map<String, Map<String, Double>> results) {
         System.out.println("\n\n" + "=".repeat(100));
-        System.out.println("ИТОГОВАЯ СВОДНАЯ ТАБЛИЦА РЕЗУЛЬТАТОВ (среднее время, мс)");
+        System.out.println(title);
         System.out.println("=".repeat(100));
 
-        // Заголовок таблицы
         System.out.printf("%-20s", "Размер");
         for (DataType dt : TEST_DATA_TYPES) {
             System.out.printf("%-15s", dt.getName());
@@ -169,8 +188,7 @@ public class Main {
         System.out.println();
         System.out.println("-".repeat(100));
 
-        // Данные таблицы
-        for (Map.Entry<String, Map<String, Double>> entry : allResults.entrySet()) {
+        for (Map.Entry<String, Map<String, Double>> entry : results.entrySet()) {
             System.out.printf("%-20s", entry.getKey());
             Map<String, Double> typeResults = entry.getValue();
 
@@ -184,11 +202,11 @@ public class Main {
             }
             System.out.println();
         }
-
         System.out.println("-".repeat(100));
+    }
 
-        // Вычисляем ускорение относительно float32
-        System.out.println("\nУСКОРЕНИЕ ОТНОСИТЕЛЬНО FLOAT32:");
+    private static void printSpeedupTable(String title, Map<String, Map<String, Double>> results) {
+        System.out.println("\n" + title);
         System.out.println("-".repeat(100));
         System.out.printf("%-20s", "Размер");
         for (DataType dt : TEST_DATA_TYPES) {
@@ -197,7 +215,7 @@ public class Main {
         System.out.println();
         System.out.println("-".repeat(100));
 
-        for (Map.Entry<String, Map<String, Double>> entry : allResults.entrySet()) {
+        for (Map.Entry<String, Map<String, Double>> entry : results.entrySet()) {
             System.out.printf("%-20s", entry.getKey());
             Map<String, Double> typeResults = entry.getValue();
             Double float32Time = typeResults.get("float32");
@@ -213,10 +231,10 @@ public class Main {
             }
             System.out.println();
         }
-
         System.out.println("=".repeat(100));
+    }
 
-        // Размер данных в памяти
+    private static void printMemoryTable() {
         System.out.println("\nРАЗМЕР ДАННЫХ В ПАМЯТИ GPU (байт на пиксель):");
         System.out.println("-".repeat(60));
         for (DataType dt : TEST_DATA_TYPES) {

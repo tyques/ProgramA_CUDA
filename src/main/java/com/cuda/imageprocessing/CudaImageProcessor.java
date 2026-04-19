@@ -14,12 +14,6 @@ import java.nio.file.Files;
 
 import static jcuda.driver.JCudaDriver.*;
 
-/**
- * Процессор изображений на базе CUDA с поддержкой разных типов данных.
- *
- * Оптимизация памяти: используется 2 буфера вместо 3,
- * либо комбинированное ядро shiftAndBlur за один проход (1 входной + 1 выходной буфер).
- */
 public class CudaImageProcessor {
 
     private static final int BLOCK_SIZE_X = 16;
@@ -34,6 +28,9 @@ public class CudaImageProcessor {
     private boolean initialized = false;
     private long totalGpuMemory = 0;
 
+    // Переменная для хранения времени выполнения только ядра (без копирований H->D->H)
+    private double lastKernelTimeMs = 0.0;
+
     public void initialize(String ptxFilePath) throws Exception {
         System.out.println("Инициализация CUDA...");
         JCudaDriver.setExceptionsEnabled(true);
@@ -43,7 +40,6 @@ public class CudaImageProcessor {
         cuDeviceGet(device, 0);
         printDeviceInfo(device);
 
-        // Запоминаем общий объём памяти GPU
         long[] totalMem = new long[1];
         cuDeviceTotalMem(totalMem, device);
         totalGpuMemory = totalMem[0];
@@ -62,6 +58,10 @@ public class CudaImageProcessor {
         System.out.println("CUDA успешно инициализирован.");
     }
 
+    public double getLastKernelTimeMs() {
+        return lastKernelTimeMs;
+    }
+
     private CUfunction getKernelFunction(String baseName, DataType dataType) throws Exception {
         String fullName = baseName + "_" + dataType.getKernelSuffix();
         CUfunction function = new CUfunction();
@@ -69,17 +69,10 @@ public class CudaImageProcessor {
         return function;
     }
 
-    /**
-     * Обработка изображения с выбором стратегии по памяти:
-     * - Если хватает памяти на 3 буфера: сдвиг + размытие (2 прохода)
-     * - Если хватает на 2 буфера: комбинированное ядро shiftAndBlur (1 проход)
-     * - Иначе: ошибка
-     */
     public BufferedImage processImage(BufferedImage image, int shiftX, int shiftY,
                                       DataType dataType) throws Exception {
         if (!initialized) {
-            throw new IllegalStateException(
-                    "CUDA не инициализирован. Вызовите initialize() сначала.");
+            throw new IllegalStateException("CUDA не инициализирован. Вызовите initialize() сначала.");
         }
 
         int width = image.getWidth();
@@ -87,7 +80,6 @@ public class CudaImageProcessor {
         long pixelCount = (long) width * height;
         long bufferSize = pixelCount * dataType.getBytesPerPixel();
 
-        // Проверяем доступную память
         long[] free = new long[1];
         long[] total = new long[1];
         cuMemGetInfo(free, total);
@@ -102,23 +94,16 @@ public class CudaImageProcessor {
 
         if (availableMemory >= memoryFor2Buffers) {
             System.out.println("  Стратегия: 2 буфера (комбинированное ядро, 1 проход)");
-            return processWithTwoBuffers(image, width, height, shiftX, shiftY,
-                    dataType, bufferSize);
+            return processWithTwoBuffers(image, width, height, shiftX, shiftY, dataType, bufferSize);
         } else {
             throw new OutOfMemoryError(String.format(
-                    "Недостаточно памяти GPU! Нужно минимум %.2f МБ (2 буфера), доступно %.2f МБ. "
-                            + "Уменьшите размер изображения или используйте тип с меньшим размером.",
-                    memoryFor2Buffers / (1024.0 * 1024.0),
-                    availableMemory / (1024.0 * 1024.0)));
+                    "Недостаточно памяти GPU! Нужно минимум %.2f МБ (2 буфера), доступно %.2f МБ.",
+                    memoryFor2Buffers / (1024.0 * 1024.0), availableMemory / (1024.0 * 1024.0)));
         }
     }
 
-    /**
-     * Обработка с 3 буферами: input -> [сдвиг] -> temp -> [размытие] -> output
-     */
     private BufferedImage processWithThreeBuffers(BufferedImage image, int width, int height,
-                                                  int shiftX, int shiftY,
-                                                  DataType dataType, long bufferSize)
+                                                  int shiftX, int shiftY, DataType dataType, long bufferSize)
             throws Exception {
         byte[] hostInput = convertImageToBytes(image, dataType);
         byte[] hostOutput = new byte[(int) bufferSize];
@@ -138,13 +123,11 @@ public class CudaImageProcessor {
             long copyStart = System.nanoTime();
             cuMemcpyHtoD(deviceInput, Pointer.to(hostInput), bufferSize);
             long copyEnd = System.nanoTime();
-            System.out.printf("  Копирование H->D: %.3f мс%n",
-                    (copyEnd - copyStart) / 1_000_000.0);
+            System.out.printf("  Копирование H->D: %.3f мс%n", (copyEnd - copyStart) / 1_000_000.0);
 
             int gridX = (width + BLOCK_SIZE_X - 1) / BLOCK_SIZE_X;
             int gridY = (height + BLOCK_SIZE_Y - 1) / BLOCK_SIZE_Y;
 
-            // Ядро сдвига
             long shiftStart = System.nanoTime();
             Pointer shiftParams = createShiftParams(
                     deviceInput, deviceTemp, width, height, shiftX, shiftY, dataType);
@@ -152,10 +135,9 @@ public class CudaImageProcessor {
                     BLOCK_SIZE_X, BLOCK_SIZE_Y, 1, 0, null, shiftParams, null);
             cuCtxSynchronize();
             long shiftEnd = System.nanoTime();
-            System.out.printf("  Ядро сдвига: %.3f мс%n",
-                    (shiftEnd - shiftStart) / 1_000_000.0);
+            double shiftTimeMs = (shiftEnd - shiftStart) / 1_000_000.0;
+            System.out.printf("  Ядро сдвига: %.3f мс%n", shiftTimeMs);
 
-            // Ядро размытия
             long blurStart = System.nanoTime();
             Pointer blurParams = Pointer.to(
                     Pointer.to(deviceTemp), Pointer.to(deviceOutput),
@@ -164,14 +146,16 @@ public class CudaImageProcessor {
                     BLOCK_SIZE_X, BLOCK_SIZE_Y, 1, 0, null, blurParams, null);
             cuCtxSynchronize();
             long blurEnd = System.nanoTime();
-            System.out.printf("  Ядро размытия: %.3f мс%n",
-                    (blurEnd - blurStart) / 1_000_000.0);
+            double blurTimeMs = (blurEnd - blurStart) / 1_000_000.0;
+            System.out.printf("  Ядро размытия: %.3f мс%n", blurTimeMs);
+
+            // Суммируем для чистого времени GPU
+            lastKernelTimeMs = shiftTimeMs + blurTimeMs;
 
             long copyBackStart = System.nanoTime();
             cuMemcpyDtoH(Pointer.to(hostOutput), deviceOutput, bufferSize);
             long copyBackEnd = System.nanoTime();
-            System.out.printf("  Копирование D->H: %.3f мс%n",
-                    (copyBackEnd - copyBackStart) / 1_000_000.0);
+            System.out.printf("  Копирование D->H: %.3f мс%n", (copyBackEnd - copyBackStart) / 1_000_000.0);
 
         } finally {
             cuMemFree(deviceInput);
@@ -182,14 +166,8 @@ public class CudaImageProcessor {
         return convertBytesToImage(hostOutput, width, height, dataType);
     }
 
-    /**
-     * Обработка с 2 буферами: input -> [сдвиг+размытие] -> output
-     * Использует комбинированное ядро shiftAndBlur.
-     * Экономит 1 буфер памяти GPU.
-     */
     private BufferedImage processWithTwoBuffers(BufferedImage image, int width, int height,
-                                                int shiftX, int shiftY,
-                                                DataType dataType, long bufferSize)
+                                                int shiftX, int shiftY, DataType dataType, long bufferSize)
             throws Exception {
         byte[] hostInput = convertImageToBytes(image, dataType);
         byte[] hostOutput = new byte[(int) bufferSize];
@@ -206,13 +184,11 @@ public class CudaImageProcessor {
             long copyStart = System.nanoTime();
             cuMemcpyHtoD(deviceInput, Pointer.to(hostInput), bufferSize);
             long copyEnd = System.nanoTime();
-            System.out.printf("  Копирование H->D: %.3f мс%n",
-                    (copyEnd - copyStart) / 1_000_000.0);
+            System.out.printf("  Копирование H->D: %.3f мс%n", (copyEnd - copyStart) / 1_000_000.0);
 
             int gridX = (width + BLOCK_SIZE_X - 1) / BLOCK_SIZE_X;
             int gridY = (height + BLOCK_SIZE_Y - 1) / BLOCK_SIZE_Y;
 
-            // Комбинированное ядро (сдвиг + размытие за 1 проход)
             long kernelStart = System.nanoTime();
             Pointer params = createShiftParams(
                     deviceInput, deviceOutput, width, height, shiftX, shiftY, dataType);
@@ -220,14 +196,15 @@ public class CudaImageProcessor {
                     BLOCK_SIZE_X, BLOCK_SIZE_Y, 1, 0, null, params, null);
             cuCtxSynchronize();
             long kernelEnd = System.nanoTime();
-            System.out.printf("  Ядро сдвиг+размытие: %.3f мс%n",
-                    (kernelEnd - kernelStart) / 1_000_000.0);
+
+            // Запоминаем чистое время выполнения ядра в переменную
+            lastKernelTimeMs = (kernelEnd - kernelStart) / 1_000_000.0;
+            System.out.printf("  Ядро сдвиг+размытие: %.3f мс%n", lastKernelTimeMs);
 
             long copyBackStart = System.nanoTime();
             cuMemcpyDtoH(Pointer.to(hostOutput), deviceOutput, bufferSize);
             long copyBackEnd = System.nanoTime();
-            System.out.printf("  Копирование D->H: %.3f мс%n",
-                    (copyBackEnd - copyBackStart) / 1_000_000.0);
+            System.out.printf("  Копирование D->H: %.3f мс%n", (copyBackEnd - copyBackStart) / 1_000_000.0);
 
         } finally {
             cuMemFree(deviceInput);
@@ -240,8 +217,7 @@ public class CudaImageProcessor {
     // ==================== Параметры ядер ====================
 
     private Pointer createShiftParams(CUdeviceptr input, CUdeviceptr output,
-                                      int width, int height, int shiftX, int shiftY,
-                                      DataType dataType) {
+                                      int width, int height, int shiftX, int shiftY, DataType dataType) {
         switch (dataType) {
             case UINT8:
                 return Pointer.to(
@@ -251,7 +227,6 @@ public class CudaImageProcessor {
                         Pointer.to(new byte[]{(byte) FILL_R}),
                         Pointer.to(new byte[]{(byte) FILL_G}),
                         Pointer.to(new byte[]{(byte) FILL_B}));
-
             case INT16:
                 return Pointer.to(
                         Pointer.to(input), Pointer.to(output),
@@ -260,7 +235,6 @@ public class CudaImageProcessor {
                         Pointer.to(new short[]{(short) FILL_R}),
                         Pointer.to(new short[]{(short) FILL_G}),
                         Pointer.to(new short[]{(short) FILL_B}));
-
             case INT32:
                 return Pointer.to(
                         Pointer.to(input), Pointer.to(output),
@@ -269,7 +243,6 @@ public class CudaImageProcessor {
                         Pointer.to(new int[]{FILL_R}),
                         Pointer.to(new int[]{FILL_G}),
                         Pointer.to(new int[]{FILL_B}));
-
             case FLOAT32:
                 return Pointer.to(
                         Pointer.to(input), Pointer.to(output),
@@ -278,7 +251,6 @@ public class CudaImageProcessor {
                         Pointer.to(new float[]{(float) FILL_R}),
                         Pointer.to(new float[]{(float) FILL_G}),
                         Pointer.to(new float[]{(float) FILL_B}));
-
             case FLOAT16:
                 return Pointer.to(
                         Pointer.to(input), Pointer.to(output),
@@ -287,7 +259,6 @@ public class CudaImageProcessor {
                         Pointer.to(new float[]{(float) FILL_R}),
                         Pointer.to(new float[]{(float) FILL_G}),
                         Pointer.to(new float[]{(float) FILL_B}));
-
             default:
                 throw new IllegalArgumentException("Неподдерживаемый тип: " + dataType);
         }
@@ -303,7 +274,7 @@ public class CudaImageProcessor {
         final int[] pixels = ((DataBufferInt) image.getRaster().getDataBuffer()).getData();
 
         ByteBuffer buffer = ByteBuffer.allocate(bufferSize);
-        buffer.order(ByteOrder.nativeOrder()); // Используем нативный порядок байт, обычно это Little Endian
+        buffer.order(ByteOrder.nativeOrder());
 
         for (int i = 0; i < pixelCount; i++) {
             int pixel = pixels[i];
@@ -333,7 +304,6 @@ public class CudaImageProcessor {
                     break;
             }
         }
-
         return buffer.array();
     }
 
@@ -379,7 +349,7 @@ public class CudaImageProcessor {
                     a = clamp(Math.round(halfToFloat(buffer.getShort())), 0, 255);
                     break;
                 default:
-                    r = g = b = a = 0; // Should not happen
+                    r = g = b = a = 0;
             }
             pixels[i] = (a << 24) | (r << 16) | (g << 8) | b;
         }
@@ -448,20 +418,16 @@ public class CudaImageProcessor {
         System.out.println("GPU устройство: " + new String(deviceName).trim());
 
         int[] major = new int[1], minor = new int[1];
-        cuDeviceGetAttribute(major,
-                CUdevice_attribute.CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, device);
-        cuDeviceGetAttribute(minor,
-                CUdevice_attribute.CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, device);
+        cuDeviceGetAttribute(major, CUdevice_attribute.CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, device);
+        cuDeviceGetAttribute(minor, CUdevice_attribute.CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, device);
         System.out.printf("Compute Capability: %d.%d%n", major[0], minor[0]);
 
         long[] totalMem = new long[1];
         cuDeviceTotalMem(totalMem, device);
-        System.out.printf("Общая память GPU: %.2f ГБ%n",
-                totalMem[0] / (1024.0 * 1024.0 * 1024.0));
+        System.out.printf("Общая память GPU: %.2f ГБ%n", totalMem[0] / (1024.0 * 1024.0 * 1024.0));
 
         int[] multiprocessors = new int[1];
-        cuDeviceGetAttribute(multiprocessors,
-                CUdevice_attribute.CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, device);
+        cuDeviceGetAttribute(multiprocessors, CUdevice_attribute.CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, device);
         System.out.println("Мультипроцессоры: " + multiprocessors[0]);
     }
 
@@ -471,8 +437,7 @@ public class CudaImageProcessor {
         cuFile.deleteOnExit();
         Files.writeString(cuFile.toPath(), cuSource);
 
-        String nvccCommand = String.format(
-                "nvcc -ptx -arch=sm_53 -o %s %s",
+        String nvccCommand = String.format("nvcc -ptx -arch=sm_53 -o %s %s",
                 ptxOutputPath, cuFile.getAbsolutePath());
 
         System.out.println("Компиляция: " + nvccCommand);
