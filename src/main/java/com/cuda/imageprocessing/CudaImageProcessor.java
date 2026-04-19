@@ -4,6 +4,7 @@ import jcuda.Pointer;
 import jcuda.driver.*;
 
 import java.awt.image.BufferedImage;
+import java.awt.image.DataBufferInt;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
@@ -92,7 +93,6 @@ public class CudaImageProcessor {
         cuMemGetInfo(free, total);
 
         long availableMemory = free[0];
-        long memoryFor3Buffers = bufferSize * 3;
         long memoryFor2Buffers = bufferSize * 2;
 
         System.out.printf("Обработка: %dx%d, тип: %s, буфер: %.2f МБ%n",
@@ -100,11 +100,7 @@ public class CudaImageProcessor {
         System.out.printf("  Память GPU: %.2f МБ свободно / %.2f МБ всего%n",
                 availableMemory / (1024.0 * 1024.0), total[0] / (1024.0 * 1024.0));
 
-        if (availableMemory >= memoryFor3Buffers) {
-            System.out.println("  Стратегия: 3 буфера (сдвиг + размытие, 2 прохода)");
-            return processWithThreeBuffers(image, width, height, shiftX, shiftY,
-                    dataType, bufferSize);
-        } else if (availableMemory >= memoryFor2Buffers) {
+        if (availableMemory >= memoryFor2Buffers) {
             System.out.println("  Стратегия: 2 буфера (комбинированное ядро, 1 проход)");
             return processWithTwoBuffers(image, width, height, shiftX, shiftY,
                     dataType, bufferSize);
@@ -302,91 +298,92 @@ public class CudaImageProcessor {
     private byte[] convertImageToBytes(BufferedImage image, DataType dataType) {
         int width = image.getWidth();
         int height = image.getHeight();
-        int bufferSize = width * height * dataType.getBytesPerPixel();
+        int pixelCount = width * height;
+        int bufferSize = pixelCount * dataType.getBytesPerPixel();
+        final int[] pixels = ((DataBufferInt) image.getRaster().getDataBuffer()).getData();
 
         ByteBuffer buffer = ByteBuffer.allocate(bufferSize);
-        buffer.order(ByteOrder.LITTLE_ENDIAN);
+        buffer.order(ByteOrder.nativeOrder()); // Используем нативный порядок байт, обычно это Little Endian
 
-        for (int y = 0; y < height; y++) {
-            for (int x = 0; x < width; x++) {
-                int pixel = image.getRGB(x, y);
-                int r = (pixel >> 16) & 0xFF;
-                int g = (pixel >> 8) & 0xFF;
-                int b = pixel & 0xFF;
-                int a = (pixel >> 24) & 0xFF;
+        for (int i = 0; i < pixelCount; i++) {
+            int pixel = pixels[i];
+            int r = (pixel >> 16) & 0xFF;
+            int g = (pixel >> 8) & 0xFF;
+            int b = pixel & 0xFF;
+            int a = (pixel >> 24) & 0xFF;
 
-                switch (dataType) {
-                    case UINT8:
-                        buffer.put((byte) r).put((byte) g).put((byte) b).put((byte) a);
-                        break;
-                    case INT16:
-                        buffer.putShort((short) r).putShort((short) g)
-                                .putShort((short) b).putShort((short) a);
-                        break;
-                    case INT32:
-                        buffer.putInt(r).putInt(g).putInt(b).putInt(a);
-                        break;
-                    case FLOAT32:
-                        buffer.putFloat(r).putFloat(g).putFloat(b).putFloat(a);
-                        break;
-                    case FLOAT16:
-                        buffer.putShort(floatToHalf(r)).putShort(floatToHalf(g))
-                                .putShort(floatToHalf(b)).putShort(floatToHalf(a));
-                        break;
-                }
+            switch (dataType) {
+                case UINT8:
+                    buffer.put((byte) r).put((byte) g).put((byte) b).put((byte) a);
+                    break;
+                case INT16:
+                    buffer.putShort((short) r).putShort((short) g).putShort((short) b).putShort((short) a);
+                    break;
+                case INT32:
+                    buffer.putInt(r).putInt(g).putInt(b).putInt(a);
+                    break;
+                case FLOAT32:
+                    buffer.putFloat((float) r).putFloat((float) g).putFloat((float) b).putFloat((float) a);
+                    break;
+                case FLOAT16:
+                    buffer.putShort(floatToHalf((float) r));
+                    buffer.putShort(floatToHalf((float) g));
+                    buffer.putShort(floatToHalf((float) b));
+                    buffer.putShort(floatToHalf((float) a));
+                    break;
             }
         }
+
         return buffer.array();
     }
 
-    private BufferedImage convertBytesToImage(byte[] data, int width, int height,
-                                              DataType dataType) {
+    private BufferedImage convertBytesToImage(byte[] data, int width, int height, DataType dataType) {
         BufferedImage image = new BufferedImage(width, height, BufferedImage.TYPE_INT_ARGB);
+        final int[] pixels = ((DataBufferInt) image.getRaster().getDataBuffer()).getData();
+
         ByteBuffer buffer = ByteBuffer.wrap(data);
-        buffer.order(ByteOrder.LITTLE_ENDIAN);
+        buffer.order(ByteOrder.nativeOrder());
 
-        for (int y = 0; y < height; y++) {
-            for (int x = 0; x < width; x++) {
-                int r, g, b, a;
+        for (int i = 0; i < pixels.length; i++) {
+            int r, g, b, a;
 
-                switch (dataType) {
-                    case UINT8:
-                        r = buffer.get() & 0xFF;
-                        g = buffer.get() & 0xFF;
-                        b = buffer.get() & 0xFF;
-                        a = buffer.get() & 0xFF;
-                        break;
-                    case INT16:
-                        r = clamp(buffer.getShort(), 0, 255);
-                        g = clamp(buffer.getShort(), 0, 255);
-                        b = clamp(buffer.getShort(), 0, 255);
-                        a = clamp(buffer.getShort(), 0, 255);
-                        break;
-                    case INT32:
-                        r = clamp(buffer.getInt(), 0, 255);
-                        g = clamp(buffer.getInt(), 0, 255);
-                        b = clamp(buffer.getInt(), 0, 255);
-                        a = clamp(buffer.getInt(), 0, 255);
-                        break;
-                    case FLOAT32:
-                        r = clamp(Math.round(buffer.getFloat()), 0, 255);
-                        g = clamp(Math.round(buffer.getFloat()), 0, 255);
-                        b = clamp(Math.round(buffer.getFloat()), 0, 255);
-                        a = clamp(Math.round(buffer.getFloat()), 0, 255);
-                        break;
-                    case FLOAT16:
-                        r = clamp(Math.round(halfToFloat(buffer.getShort())), 0, 255);
-                        g = clamp(Math.round(halfToFloat(buffer.getShort())), 0, 255);
-                        b = clamp(Math.round(halfToFloat(buffer.getShort())), 0, 255);
-                        a = clamp(Math.round(halfToFloat(buffer.getShort())), 0, 255);
-                        break;
-                    default:
-                        throw new IllegalArgumentException("Неподдерживаемый тип: " + dataType);
-                }
-
-                image.setRGB(x, y, (a << 24) | (r << 16) | (g << 8) | b);
+            switch (dataType) {
+                case UINT8:
+                    r = buffer.get() & 0xFF;
+                    g = buffer.get() & 0xFF;
+                    b = buffer.get() & 0xFF;
+                    a = buffer.get() & 0xFF;
+                    break;
+                case INT16:
+                    r = clamp(buffer.getShort(), 0, 255);
+                    g = clamp(buffer.getShort(), 0, 255);
+                    b = clamp(buffer.getShort(), 0, 255);
+                    a = clamp(buffer.getShort(), 0, 255);
+                    break;
+                case INT32:
+                    r = clamp(buffer.getInt(), 0, 255);
+                    g = clamp(buffer.getInt(), 0, 255);
+                    b = clamp(buffer.getInt(), 0, 255);
+                    a = clamp(buffer.getInt(), 0, 255);
+                    break;
+                case FLOAT32:
+                    r = clamp(Math.round(buffer.getFloat()), 0, 255);
+                    g = clamp(Math.round(buffer.getFloat()), 0, 255);
+                    b = clamp(Math.round(buffer.getFloat()), 0, 255);
+                    a = clamp(Math.round(buffer.getFloat()), 0, 255);
+                    break;
+                case FLOAT16:
+                    r = clamp(Math.round(halfToFloat(buffer.getShort())), 0, 255);
+                    g = clamp(Math.round(halfToFloat(buffer.getShort())), 0, 255);
+                    b = clamp(Math.round(halfToFloat(buffer.getShort())), 0, 255);
+                    a = clamp(Math.round(halfToFloat(buffer.getShort())), 0, 255);
+                    break;
+                default:
+                    r = g = b = a = 0; // Should not happen
             }
+            pixels[i] = (a << 24) | (r << 16) | (g << 8) | b;
         }
+
         return image;
     }
 
